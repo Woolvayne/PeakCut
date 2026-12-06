@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-ai-")
 os.environ["DATABASE_URL"] = ""
@@ -156,6 +157,19 @@ check("discovered gemini model without responseSchema support succeeds via promp
 
 def explained(text):
     return ai.explain(ai.AIError(text))
+
+
+def httpx_err(kind):
+    import ssl as _ssl
+    if kind == "SSLCertVerificationError":
+        try:
+            raise _ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get local issuer certificate")
+        except _ssl.SSLCertVerificationError as inner:
+            try:
+                raise ai.httpx.ConnectError("connect failed") from inner
+            except ai.httpx.ConnectError as outer:
+                return outer
+    raise AssertionError(kind)
 check("a real unknown model (404) still names the model",
       "doesn't know the model" in explained("HTTP 404 models/gemini-old is not found for API version v1beta, or is not supported for generateContent"))
 check("a retired or new-user-restricted model (404) says it is retired rather than unknown",
@@ -169,6 +183,144 @@ check("a 400 about the request itself is not called an unknown model",
 check("a 404 that is not about a model is not called an unknown model",
       "doesn't know" not in explained('HTTP 404 {"error": {"message": "Method not allowed for this path"}}'))
 check("quota is still quota", "limit" in explained('HTTP 429 {"error": {"status": "RESOURCE_EXHAUSTED"}}'))
+
+# ---- time limits: PEAKCUT_AI_TIMEOUT is used when no explicit timeout is passed, and fallbacks share one budget
+check("bad timeout values in .env fall back instead of breaking",
+      config._env_seconds("PEAKCUT_DOES_NOT_EXIST", 180.0) == 180.0 and
+      (os.environ.update(PEAKCUT_BAD_TIMEOUT="abc"), config._env_seconds("PEAKCUT_BAD_TIMEOUT", 180.0))[1] == 180.0)
+
+timeouts_seen = []
+ai.save("lmstudio", "local-model", "http://127.0.0.1:1234/v1", "")
+
+
+def timeout_post(url, json=None, headers=None, timeout=None):
+    timeouts_seen.append(timeout)
+    return Reply(200, {"choices": [{"finish_reason": "stop", "message": {"content": '["ok"]'}}],
+                       "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+
+
+ai.httpx.post = timeout_post
+old_limit = config.AI_TIMEOUT
+try:
+    config.AI_TIMEOUT = 600.0
+    ai.call("local-model", "hi", {"type": "ARRAY", "items": {"type": "STRING"}})
+    ai.call("local-model", "hi", {"type": "ARRAY", "items": {"type": "STRING"}}, timeout=45)
+finally:
+    config.AI_TIMEOUT = old_limit
+check("configured AI timeout is used and an explicit live timeout wins",
+      len(timeouts_seen) == 2 and abs(timeouts_seen[0] - 600.0) < 0.5 and abs(timeouts_seen[1] - 45.0) < 0.5, str(timeouts_seen))
+
+
+def slow_refusal_post(url, json=None, headers=None, timeout=None):
+    timeouts_seen.append(timeout)
+    import time as _t
+    _t.sleep(0.03)
+    return Reply(400, {"error": {"message": "response_format is not supported"}})
+
+
+timeouts_seen.clear()
+ai.httpx.post = slow_refusal_post
+try:
+    ai.call("local-model", "hi", {"type": "ARRAY"}, timeout=0.05)
+except Exception as e:
+    err = type(e).__name__
+check("parameter fallbacks share one deadline instead of multiplying the timeout",
+      len(timeouts_seen) <= 2 and all(t <= 0.05 for t in timeouts_seen), str((err, timeouts_seen)))
+
+ctx_calls = []
+
+
+def context_refusal_post(url, json=None, headers=None, timeout=None):
+    ctx_calls.append(json)
+    return Reply(400, {"error": {"message": "Trying to keep the first 4096 tokens when context length exceeded"}})
+
+
+ai.httpx.post = context_refusal_post
+try:
+    ai.call("local-model", "hi", {"type": "ARRAY"})
+    ctx_err = ""
+except ai.AIError as e:
+    ctx_err = ai.explain(e)
+check("a context-length 400 is sent only once, not three times", len(ctx_calls) == 1, str(len(ctx_calls)))
+check("a context-length 400 says to raise LM Studio's context length",
+      "16384" in ctx_err and "context window" in ctx_err and "doesn't know" not in ctx_err, ctx_err)
+
+# ---- reasoning models, <think> blocks and typed content parts
+for label, msg in (
+    ("reasoning_content string", {"content": "", "reasoning_content": 'thinking...\n["ok"]'}),
+    ("reasoning part list", {"content": None, "reasoning": [{"type": "reasoning", "text": "hmm"}, {"type": "text", "text": ' ["ok"]'}]}),
+    ("typed content parts", {"content": [{"type": "text", "text": '["ok"]'}]}),
+    ("think block before JSON", {"content": "<think>let me think about { this }</think>\n```json\n[\"ok\"]\n```"}),
+):
+    ai.httpx.post = lambda url, json=None, headers=None, timeout=None, _m=msg: Reply(
+        200, {"choices": [{"finish_reason": "stop", "message": _m}], "usage": {"prompt_tokens": 7, "completion_tokens": 9}})
+    got, s_tok, w_tok = ai.call("local-model", "hi", {"type": "ARRAY"})
+    check(f"openai-compatible: {label} still yields JSON", got == ["ok"] and (s_tok, w_tok) == (7, 9), str(got))
+
+sse = Reply(200, {})
+sse.json = lambda: (_ for _ in ()).throw(ValueError("not json"))
+sse.text = 'data: {"choices":[{"delta":{"reasoning_content":"[\\"ok"}}]}\n\ndata: {"choices":[{"delta":{"reasoning_content":"\\"]"}}],"usage":{"prompt_tokens":3,"completion_tokens":4}}\n\ndata: [DONE]\n'
+ai.httpx.post = lambda *a, **k: sse
+got, s_tok, w_tok = ai.call("local-model", "hi", {"type": "ARRAY"})
+check("SSE stream carrying only reasoning_content still yields JSON", got == ["ok"] and w_tok == 4, str(got))
+
+# ---- cut-off / non-JSON 200 answers become Unreadable with tokens, so ask_ai counts them and retries
+attempts = []
+
+
+def cut_then_ok(model, prompt, schema, timeout=None, *a, **k):
+    attempts.append(model)
+    if len(attempts) == 1:
+        return ai._parse_answer('["unfin', "length", 120, 40)
+    return ["ok"], 10, 5
+
+
+with ctx.as_user(u1.id), patch.object(ai, "current", return_value={
+        "provider": "lmstudio", "models": ["local-model"], "base_url": "http://127.0.0.1:1234/v1", "key": ""}), \
+        patch.object(config, "ai_ready", return_value=True), patch.object(ai, "call", side_effect=cut_then_ok):
+    before = usage.summary({})["tokens_total"]
+    got, _m, _spent = brain.ask_ai("hi", {"type": "ARRAY"}, purpose="Diag test")
+    after = usage.summary({})["tokens_total"]
+check("a cut-off 200 answer is retried by ask_ai", got == ["ok"] and len(attempts) == 2, str(attempts))
+check("tokens of the unreadable first try are still recorded in usage", after - before == 120 + 40 + 10 + 5, str((before, after)))
+try:
+    ai._parse_answer('["unfin', "length", 120, 40)
+    unreadable = None
+except ai.Unreadable as e:
+    unreadable = e
+check("cut-off 200 raises Unreadable carrying sent/wrote",
+      unreadable is not None and (unreadable.sent, unreadable.wrote) == (120, 40) and "ran out of output tokens" in str(unreadable))
+
+# ---- explain(): every real AI failure gets an actionable reason, without keys or local paths
+ai.save("openrouter", "some/model", "", "sk-or-v1-secretabcdef1234567890")
+msgs = {
+    "402 credit": ai.explain(ai.AIError("HTTP 402 {\"error\":{\"message\":\"Insufficient credits\"}}")),
+    "generic 400": ai.explain(ai.AIError('HTTP 400 {"error":{"message":"Bad weight in C:\\\\peakcut-data\\\\tmp\\\\a.json"}}')),
+    "wrapped SSL": ai.explain(httpx_err("SSLCertVerificationError")),
+    "proxy": ai.explain(ai.httpx.ProxyError("403 Forbidden")),
+    "cloud timeout": ai.explain(ai.httpx.ReadTimeout("timed out")),
+    "unreadable": ai.explain(ai.Unreadable("The AI returned an empty answer.", 10, 20)),
+    "fallback AIError": ai.explain(ai.AIError("Unexpected reply with key sk-or-v1-secretabcdef1234567890")),
+}
+check("402 says out of credit", "out of credit" in msgs["402 credit"], msgs["402 credit"])
+check("generic 400 shows provider message, hides file path, never says unknown model",
+      "Bad weight" in msgs["generic 400"] and "peakcut-data" not in msgs["generic 400"]
+      and "doesn't know" not in msgs["generic 400"], msgs["generic 400"])
+check("wrapped SSL error explains certificate/clock/antivirus", "certificate" in msgs["wrapped SSL"], msgs["wrapped SSL"])
+check("proxy error mentions NO_PROXY", "NO_PROXY" in msgs["proxy"], msgs["proxy"])
+check("cloud timeout names the time limit", "too long" in msgs["cloud timeout"] and "PEAKCUT_AI_TIMEOUT" in msgs["cloud timeout"], msgs["cloud timeout"])
+check("Unreadable explains non-JSON answer", "usable JSON" in msgs["unreadable"], msgs["unreadable"])
+check("no explanation ever leaks an API key", all("secretabcdef" not in v and "test-key-123456" not in v for v in msgs.values()), str(msgs))
+
+ai.save("lmstudio", "local-model", "", "")
+local_refused = ai.explain(ai.httpx.ConnectError("[WinError 10061] No connection could be made because the target machine actively refused it"))
+check("LM Studio connection refused says Start Server, not 'internet connection'",
+      "Start Server" in local_refused and "internet connection" not in local_refused, local_refused)
+local_slow = ai.explain(ai.httpx.ReadTimeout(""))
+check("LM Studio timeout names PEAKCUT_AI_TIMEOUT and smaller model advice",
+      "PEAKCUT_AI_TIMEOUT" in local_slow and "600" in local_slow, local_slow)
+check("unrelated plain strings are still not guessed at", ai.explain("something odd") == "")
+
 ai.httpx.get, ai.httpx.post = real_get, real_post_fn
 
 print("ALL PASSED" if not fails else f"{len(fails)} failed")

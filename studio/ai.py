@@ -22,9 +22,13 @@ These optional .env settings only apply while the service is the one .env names:
 import base64
 import hashlib
 import json
+import math
 import os
 import re
+import ssl
 import threading
+import time
+from urllib.parse import urlparse
 
 import httpx
 
@@ -186,11 +190,14 @@ def list_models(provider_id=None, address=None, with_key=None) -> list:
         raise ValueError("Enter the service's address first.")
     how = PROVIDERS[p][2]
     if how == "gemini":
-        r = httpx.get(base, params={"pageSize": 200}, headers={"x-goog-api-key": k}, timeout=10)
+        r = httpx.get(base, params={"pageSize": 200}, headers={"x-goog-api-key": k},
+                      timeout=min(10.0, config.AI_MODELS_TIMEOUT))
     elif how == "anthropic":
-        r = httpx.get(f"{base}/models", params={"limit": 200}, headers={"x-api-key": k, "anthropic-version": "2023-06-01"}, timeout=20)
+        r = httpx.get(f"{base}/models", params={"limit": 200},
+                      headers={"x-api-key": k, "anthropic-version": "2023-06-01"}, timeout=config.AI_MODELS_TIMEOUT)
     else:
-        r = httpx.get(f"{base}/models", headers={"Authorization": f"Bearer {k}"} if k else {}, timeout=20)
+        r = httpx.get(f"{base}/models", headers={"Authorization": f"Bearer {k}"} if k else {},
+                      timeout=config.AI_MODELS_TIMEOUT)
     if r.status_code != 200:
         raise AIError(f"HTTP {r.status_code} {r.text[:200].replace(k or chr(0), '<key>')}")
     data = r.json()
@@ -323,9 +330,90 @@ def is_busy(e) -> bool:
     return bool(re.search(r"\bHTTP 5\d\d\b", str(e)))
 
 
+_PATH_IN_ERROR = re.compile(r"(?:[A-Za-z]:)?[\\/][^\s'\"<>]*[\\/][^\s'\"<>]+")
+_SECRET_IN_ERROR = (
+    (re.compile(r"sk-or-v1-[A-Za-z0-9_\-]{6,}"), "<key>"),
+    (re.compile(r"gsk_[A-Za-z0-9_\-]{6,}"), "<key>"),
+    (re.compile(r"sk-[A-Za-z0-9_\-]{10,}"), "<key>"),
+    (re.compile(r"AIza[0-9A-Za-z_\-]{16,}"), "<key>"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{6,}"), r"\1<key>"),
+)
+_CONTEXT_ERROR = re.compile(
+    r"context[ _-]?length|maximum context|context window|too many tokens|reduce the length|"
+    r"exceeds? the context|prompt is too long|n_ctx|input.{0,30}too long", re.I)
+
+
+def _is_context_error(text: str) -> bool:
+    return bool(_CONTEXT_ERROR.search(text or ""))
+
+
+def _error_chain(e) -> str:
+    """Nested causes too, with class names: httpx wraps ssl and socket errors inside ConnectError/ReadError."""
+    if isinstance(e, str):
+        return e
+    parts, seen, cur = [], set(), e
+    while isinstance(cur, BaseException) and id(cur) not in seen:
+        seen.add(id(cur))
+        parts.append(f"{type(cur).__name__}: {cur}")
+        cur = cur.__cause__ or cur.__context__
+    return " <- ".join(parts) or str(e)
+
+
+def _has_ssl_error(e) -> bool:
+    cur, seen = e, set()
+    while isinstance(cur, BaseException) and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    low = _error_chain(e).lower()
+    return "certificate_verify_failed" in low or "certificate verify failed" in low
+
+
+def _target_base(who: str, about: str = "") -> str:
+    if not about or ALIASES.get(about, about) == provider():
+        return base_url()
+    return PROVIDERS.get(who, ("", ""))[1]
+
+
+def _is_local_target(who: str, about: str = "") -> bool:
+    if who in ("ollama", "lmstudio"):
+        return True
+    host = (urlparse(_target_base(who, about) or "").hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1") or host.startswith(("192.168.", "10."))
+
+
+def _clean_detail(text: str, limit: int = 200) -> str:
+    """The provider's own short message, with API keys and server file paths taken out."""
+    s = re.sub(r"^HTTP \d{3}\s*", "", str(text or "").strip())
+    try:
+        data = json.loads(s)
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                s = str(err.get("message") or err.get("status") or s)
+            elif isinstance(err, str):
+                s = err
+            elif data.get("message"):
+                s = str(data["message"])
+    except ValueError:
+        pass
+    if key():
+        s = s.replace(key(), "<key>")
+    for rx, repl in _SECRET_IN_ERROR:
+        s = rx.sub(repl, s)
+    s = re.sub(r"\s+", " ", _PATH_IN_ERROR.sub("[file]", s)).strip()
+    return s[:limit].rstrip() + ("..." if len(s) > limit else "")
+
+
 def explain(e, about: str = "") -> str:
-    """What went wrong with an AI call, in words the owner can act on."""
-    text, low = str(e), str(e).lower()
+    """What went wrong with an AI call, in words the owner can act on.
+
+    Every real AI failure (an HTTP status from the service, Unreadable, AIError, or an httpx/ssl/socket error)
+    gets a concrete reason. Unrelated plain strings are still left alone ("") rather than guessed at."""
+    text = str(e or "")
+    chain = _error_chain(e)
+    low, chain_low = text.lower(), chain.lower()
     who = ALIASES.get(about, about) if about else provider()      # the service being asked about
     service = PROVIDERS.get(who, ("The AI service",))[0]
     name = (models() or ["?"])[0]
@@ -334,18 +422,74 @@ def explain(e, about: str = "") -> str:
     if is_busy(e):
         return f"{service} is very busy right now. Try again in a minute, or pick another model."
     if status in ("401", "403") or "api key" in low or "api_key" in low or "unauthorized" in low or "permission" in low:
-        return f"{service} refused the key. Paste a working key on the AI page."
+        extra = (" With OpenRouter, also check Settings -> Privacy: blocking providers that log/train can refuse "
+                 "a request like this." if who == "openrouter" and status == "403" else "")
+        return f"{service} refused the key. Paste a working key on the AI page.{extra}"
+    if status == "402" or "insufficient credits" in low or "payment required" in low or "spending cap" in low or "spend cap" in low:
+        return (f"{service} says this account is out of credit (HTTP 402). Add credit with {service} "
+                "or pick another model on the AI page.")
     if "no longer available" in low or "deprecated" in low or "retired" in low or "discontinued" in low:
         return f"{service} has retired \"{name}\" (or it isn't available to new keys). Open the AI page, press Find models and pick a newer model."
     # Only a 404 that is about a model says the model is unknown. A 400 like "API key not found" or a stray
     # "404" inside some other message must not be reported as an unknown model.
     if (status == "404" and "model" in low) or (not status and ("404" in text or "not found" in low or "does not exist" in low or "unknown model" in low or "not_found" in low)) \
             or (status and "is not found for api version" in low):
-        return f"{service} doesn't know the model \"{name}\". Open the AI page, press Find models and pick one from the list."
+        extra = (" With OpenRouter this can also mean Settings -> Privacy blocks every provider for this model."
+                 if who == "openrouter" else "")
+        return f"{service} doesn't know the model \"{name}\". Open the AI page, press Find models and pick one from the list.{extra}"
     if "429" in text or "quota" in low or "rate limit" in low or "exhausted" in low:
+        if re.search(r"per ?day|daily|\brpd\b|\btpd\b", low):
+            return (f"{service} says the key has hit its daily limit. Waiting a minute won't help: pick another model "
+                    f"on the AI page, or check your plan with {service}.")
         return f"{service} says the key has hit its limit or has no credit left. Check the account with {service}, or try again later."
-    if "connect" in low or "timed out" in low or "timeout" in low or "getaddrinfo" in low or "refused" in low or "nodename" in low or "servname" in low or "nameresolutionerror" in low or "name resolution" in low:
-        return f"PeakCut couldn't reach {service}. Check the internet connection" + (" and that Ollama is running." if who == "ollama" else ".")
+    if status in ("400", "422") and _is_context_error(text):
+        hint = (" Load the model with a context length of at least 16384 (32768 is better) - in LM Studio that is "
+                "in the model load settings under Context Length." if _is_local_target(who, about) else
+                " Pick a model with a larger context window.")
+        return (f"The request doesn't fit in \"{name}\"'s context window (HTTP {status}). PeakCut sends about 1,300 "
+                f"tokens of rules and JSON format plus the transcript.{hint}")
+    if isinstance(e, Unreadable) or "did not answer with json" in low or "answer could not be read" in low \
+            or "empty answer" in low or "before finishing its json" in low:
+        detail = _clean_detail(text, 160)
+        return (f"{service} (\"{name}\") answered, but not with usable JSON. {detail} Use a non-reasoning instruct "
+                "model (3B or larger when running locally), turn off thinking, or raise the context/output limit.")
+    if _has_ssl_error(e):
+        return (f"The HTTPS connection to {service} was refused because its certificate could not be verified. "
+                "Check this machine's date and time, and whether antivirus or a company firewall inspects HTTPS traffic.")
+    if "proxyerror" in chain_low or "proxy error" in chain_low:
+        return ("A proxy server blocked the AI request. Check HTTP_PROXY/HTTPS_PROXY, and set "
+                "NO_PROXY=127.0.0.1,localhost so local models (LM Studio, Ollama) are not sent through a proxy.")
+    if "timeout" in chain_low or "timed out" in chain_low:
+        limit = config.LIVE_AI_TIMEOUT if "live" in low else config.AI_TIMEOUT
+        if _is_local_target(who, about):
+            return (f"{service} (\"{name}\") took too long to answer (limit {limit:.0f}s). Local models send nothing "
+                    "until loading, reading the transcript and writing JSON are all done. Load the model ahead of "
+                    "time, use a smaller instruct model (3B-8B Q4_K_M), avoid rendering at the same time, or set "
+                    "PEAKCUT_AI_TIMEOUT higher in .env (for example 600) and restart PeakCut.")
+        return (f"{service} took too long to answer (limit {limit:.0f}s). Try again, pick a faster model, or set "
+                "PEAKCUT_AI_TIMEOUT higher in .env and restart PeakCut.")
+    if status in ("400", "422"):
+        return f"{service} rejected the request (HTTP {status}). {_clean_detail(text)}".strip()
+    if any(k in chain_low for k in ("connect", "getaddrinfo", "refused", "10061", "10054", "10053", "nodename",
+                                    "servname", "nameresolutionerror", "name resolution", "remoteprotocolerror",
+                                    "connection reset", "connection has been closed", "forcibly closed")):
+        addr = _target_base(who, about)
+        if who == "lmstudio":
+            return (f"PeakCut couldn't reach LM Studio at {addr}. In LM Studio on this machine open Developer and "
+                    "press Start Server (port 1234), then load a model. If LM Studio runs on another PC, turn on "
+                    "'Serve on Local Network' there, allow the port in its firewall, and use that PC's IP instead "
+                    "of 127.0.0.1.")
+        if who == "ollama":
+            return f"PeakCut couldn't reach {service} at {addr}. Check that Ollama is running."
+        if _is_local_target(who, about):
+            return (f"PeakCut couldn't reach the local AI service at {addr}. Check that its server is running and "
+                    "that the address (including port and /v1) is right.")
+        return f"PeakCut couldn't reach {service}. Check the internet connection, DNS and firewall."
+    if status:
+        return f"{service} returned HTTP {status}. {_clean_detail(text)}".strip()
+    if isinstance(e, AIError):
+        detail = _clean_detail(text)
+        return f"{service} error: {detail}" if detail else f"{service} reported an unspecified error."
     return ""
 
 
@@ -422,13 +566,27 @@ def _json_chunks(text: str):
     return out
 
 
+_THINK_BLOCK = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.I | re.S)
+
+
+def _text_of(value) -> str:
+    """Message text whether a service sent a plain string or a list of typed parts (OpenRouter, some local servers)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(_text_of(p) for p in value)
+    if isinstance(value, dict):
+        return _text_of(value.get("text") if value.get("text") is not None else value.get("content"))
+    return ""
+
+
 def _parse(text):
-    """The JSON in an answer, even if the model wrapped it in a code fence or a sentence.
+    """The JSON in an answer, even if the model wrapped it in a code fence, a <think> block or a sentence.
 
     A model that is not careful sometimes puts a sentence in front of the JSON,
     or a second object after it, or forgets a comma. The JSON is looked for
     inside the answer rather than demanded of it."""
-    text = (text or "").strip()
+    text = _THINK_BLOCK.sub("", _text_of(text)).strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
     out = None
     try:
@@ -451,6 +609,53 @@ def _parse(text):
     if isinstance(out, dict) and "items" in out:
         out = out["items"]
     return out
+
+
+def _parse_answer(text, finish_reason, sent: int, wrote: int):
+    """(parsed JSON, sent, wrote) out of a 200 answer, or Unreadable carrying the tokens already counted.
+
+    Raising Unreadable (not plain AIError) lets brain.ask_ai record the spent tokens and try again."""
+    try:
+        return _parse(text), sent, wrote
+    except AIError as e:
+        preview = re.sub(r"\s+", " ", _THINK_BLOCK.sub("", _text_of(text))).strip()[:160]
+        cut = str(finish_reason or "").lower() in ("length", "max_tokens")
+        if cut:
+            why = "The AI ran out of output tokens before finishing its JSON."
+            if preview:
+                why += f" Cut off at: {preview}"
+        elif not preview:
+            why = "The AI returned an empty answer."
+        else:
+            why = f"The AI did not answer with JSON. It said: {preview}"
+        raise Unreadable(why, sent, wrote) from e
+
+
+# ---------------------------------------------------------------- one shared time budget per call
+def _budget(timeout: float | None, default: float | None = None) -> tuple[float, float]:
+    """(deadline, seconds) for one logical call. Parameter fallbacks share this budget instead of multiplying it."""
+    secs = float(timeout) if timeout is not None else float(default if default is not None else config.AI_TIMEOUT)
+    if not math.isfinite(secs) or secs <= 0:
+        secs = config.AI_TIMEOUT
+    return time.monotonic() + secs, secs
+
+
+def _remaining(deadline: float, budget: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0.05:
+        raise httpx.ReadTimeout(f"The AI did not answer within its {budget:.0f}s timeout.")
+    return left
+
+
+def _param_refusal(text: str, fields: tuple[str, ...]) -> bool:
+    """True only when a 400/422 complains about an optional field we can drop on retry.
+
+    A context-length error or any other bad request is never fixed by dropping temperature or JSON mode,
+    so it fails at once instead of being sent up to three times."""
+    low = (text or "").lower()
+    if _is_context_error(low) or "api key" in low or "api_key" in low:
+        return False
+    return any(f in low for f in fields) or bool(re.search(r"json\s*(mode|object|schema)|structured output", low))
 
 
 # ---------------------------------------------------------------- one call
@@ -518,7 +723,7 @@ def hear(model: str, prompt: str, audio: tuple, schema: dict, timeout: float | N
     return _gemini(model, prompt, schema, timeout, temperature, audio=audio)
 
 
-def word_times(audio: tuple, lang: str = "", timeout: float = 180):
+def word_times(audio: tuple, lang: str = "", timeout: float | None = None):
     """Each word said in this sound with its start and end, from Gemini's speech-to-text model: ([{"w", "s", "e"}],
     tokens sent, tokens written), or None when there is no such model in use."""
     model = timing_model()
@@ -530,7 +735,8 @@ def word_times(audio: tuple, lang: str = "", timeout: float = 180):
     body = {"model": "models/" + _gem(model), "generation_config": {"transcription_config": tc},
             "input": [{"type": "audio", "data": base64.b64encode(audio[0]).decode(), "mime_type": audio[1]}]}
     url = os.environ.get("PEAKCUT_AI_INTERACTIONS", "").strip() or base_url().rsplit("/models", 1)[0] + "/interactions"
-    r = httpx.post(url, json=body, headers={"x-goog-api-key": key()}, timeout=timeout)
+    r = httpx.post(url, json=body, headers={"x-goog-api-key": key()},
+                   timeout=config.AI_TIMEOUT if timeout is None else timeout)
     if r.status_code != 200:
         _fail(r, model)
     data = r.json()
@@ -560,12 +766,13 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
         body = {"contents": [{"role": "user", "parts": [
             {"text": prompt},
             {"inline_data": {"mimeType": "image/jpeg", "data": b64}}]}]}
+        wait = config.AI_TIMEOUT if timeout is None else timeout
         r = httpx.post(f"{base_url()}/{_gem(model)}:generateContent", json=body,
-                       headers={"x-goog-api-key": key()}, timeout=timeout or 120)
+                       headers={"x-goog-api-key": key()}, timeout=wait)
         if r.status_code != 200:
             _fail(r, model)
         data = r.json()
-        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
+        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought"))
         u = data.get("usageMetadata", {})
         sent = int(u.get("promptTokenCount") or 0)
         return text, sent, max(0, int(u.get("totalTokenCount") or 0) - sent)
@@ -573,7 +780,7 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
         body = {"model": model, "max_tokens": 300, "messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
             {"type": "text", "text": prompt}]}]}
-        r = httpx.post(f"{base_url()}/messages", json=body, timeout=timeout or 120,
+        r = httpx.post(f"{base_url()}/messages", json=body, timeout=config.AI_TIMEOUT if timeout is None else timeout,
                        headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
         if r.status_code != 200:
             _fail(r, model)
@@ -585,7 +792,8 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
     body = {"model": model, "stream": False, "messages": [{"role": "user", "content": [
         {"type": "text", "text": prompt},
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}}]}]}
-    r = httpx.post(f"{base_url()}/chat/completions", json=body, headers=headers, timeout=timeout or 120)
+    r = httpx.post(f"{base_url()}/chat/completions", json=body, headers=headers,
+                   timeout=config.AI_TIMEOUT if timeout is None else timeout)
     if r.status_code != 200:
         _fail(r, model)
     data = _openai_body(r)
@@ -615,12 +823,14 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
     if thinking:                   # a number is a thinking budget (older models), a word a thinking level (newer ones)
         gen["thinkingConfig"] = {"thinkingBudget": int(thinking)} if str(thinking).isdigit() else {"thinkingLevel": str(thinking)}
     body = {"contents": [{"role": "user", "parts": media + [{"text": prompt}]}], "generationConfig": gen}
-    r = httpx.post(url, json=body, headers=headers, timeout=timeout or 120)
+    deadline, budget = _budget(timeout)
+    r = httpx.post(url, json=body, headers=headers, timeout=_remaining(deadline, budget))
     used_plain = False
-    if r.status_code in (400, 422) and "api key" not in r.text.lower() and "api_key" not in r.text.lower():
+    if r.status_code in (400, 422) and _param_refusal(
+            r.text, ("responseschema", "response_schema", "responsemimetype", "response_mime_type", "thinkingconfig")):
         # Models like Gemma in the Gemini list support generateContent without responseSchema.
         plain = {"contents": [{"role": "user", "parts": media + [{"text": _wrapped(prompt, schema)}]}]}
-        r = httpx.post(url, json=plain, headers=headers, timeout=timeout or 120)
+        r = httpx.post(url, json=plain, headers=headers, timeout=_remaining(deadline, budget))
         used_plain = True
     if r.status_code != 200:
         _fail(r, model)
@@ -628,11 +838,17 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
     u = data.get("usageMetadata", {})
     sent = int(u.get("promptTokenCount") or 0)
     wrote = max(0, int(u.get("totalTokenCount") or 0) - sent)    # the answer, and any thinking counted with it
+    cand = (data.get("candidates") or [{}])[0] or {}
+    finish = "length" if cand.get("finishReason") == "MAX_TOKENS" else cand.get("finishReason")
     try:
-        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
-        parsed = _parse(text) if used_plain else json.loads(text)
-    except (KeyError, IndexError, TypeError, ValueError, AIError) as e:
-        raise Unreadable("The AI's answer could not be read.", sent, wrote) from e
+        # Thinking parts ({"thought": true, ...}) are not the JSON answer.
+        text = "".join(p.get("text", "") for p in cand["content"]["parts"] if not p.get("thought"))
+        if used_plain:
+            return _parse_answer(text, finish, sent, wrote)
+        parsed = json.loads(text)
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        why = "The AI ran out of output tokens before finishing its JSON." if finish == "length" else "The AI's answer could not be read."
+        raise Unreadable(why, sent, wrote) from e
     return parsed, sent, wrote
 
 
@@ -642,26 +858,37 @@ def _openai_body(r):
     Some OpenAI-compatible servers answer with a stream of events unless the
     request says otherwise, so the answer is read from whichever shape arrived.
     A model that answers with a tool call instead of a message leaves the JSON in
-    the call's arguments, so that is used too."""
+    the call's arguments. A reasoning model that leaves content empty may put its
+    answer in reasoning_content / reasoning instead."""
     try:
         data = r.json()
     except ValueError:
         data = _from_events(r.text)
+    if not isinstance(data, dict):
+        return {"choices": []}
     for ch in data.get("choices") or []:
         msg = ch.get("message") or {}
+        if "content" in msg:
+            msg["content"] = _text_of(msg.get("content"))
         if (msg.get("content") or "").strip():
             continue
+        found = False
         for call in msg.get("tool_calls") or []:
             args = (call.get("function") or {}).get("arguments")
             if args:
                 msg["content"] = args
+                found = True
                 break
+        if not found:
+            thought = _text_of(msg.get("reasoning_content")) or _text_of(msg.get("reasoning"))
+            if thought:
+                msg["content"] = thought
     return data
 
 
 def _from_events(text: str) -> dict:
     """Read an answer out of a server-sent event stream."""
-    parts, usage, calls = [], {}, {}
+    parts, thoughts, usage, calls = [], [], {}, {}
     for line in (text or "").splitlines():
         line = line.strip()
         if not line.startswith("data:"):
@@ -677,13 +904,14 @@ def _from_events(text: str) -> dict:
         for ch in d.get("choices") or []:
             for piece in ((ch.get("message") or {}), (ch.get("delta") or {})):
                 if piece.get("content"):
-                    parts.append(piece["content"])
+                    parts.append(_text_of(piece["content"]))
+                thought = _text_of(piece.get("reasoning_content")) or _text_of(piece.get("reasoning"))
+                if thought:
+                    thoughts.append(thought)
                 for call in piece.get("tool_calls") or []:
                     i = call.get("index", 0)
                     calls[i] = calls.get(i, "") + ((call.get("function") or {}).get("arguments") or "")
-    message = {"content": "".join(parts)}
-    if not message["content"] and calls:
-        message["content"] = "".join(calls.values())
+    message = {"content": "".join(parts) or "".join(calls[i] for i in sorted(calls)) or "".join(thoughts)}
     return {"choices": [{"message": message}], "usage": usage}
 
 
@@ -695,28 +923,40 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None):
             {"type": "image_url", "image_url": {"url": f"data:{typ};base64," + base64.b64encode(raw).decode()}} for raw, typ in images]
     body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": False}
     # Most services accept these two extras; a few models refuse one of them, so they are dropped on a refusal.
+    # All attempts share one time budget, and a refusal about anything else (like context length) stops at once.
     extras = [{"temperature": temperature, "response_format": {"type": "json_object"}}, {"response_format": {"type": "json_object"}}, {}]
+    deadline, budget = _budget(timeout)
     r = None
-    for extra in extras:
-        r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=timeout or 180)
-        if r.status_code not in (400, 422):
+    for i, extra in enumerate(extras):
+        r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers,
+                       timeout=_remaining(deadline, budget))
+        if r.status_code not in (400, 422) or i == len(extras) - 1:
+            break
+        if not _param_refusal(r.text, ("temperature", "response_format", "responseformat")):
             break
     if r.status_code != 200:
         _fail(r, model)
     data = _openai_body(r)
     u = data.get("usage") or {}
-    return _parse(data["choices"][0]["message"].get("content")), int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+    sent = int(u.get("prompt_tokens") or 0)
+    wrote = int(u.get("completion_tokens") or 0)
+    ch = (data.get("choices") or [{}])[0] or {}
+    text = ((ch.get("message") or {}).get("content") or "")
+    return _parse_answer(text, ch.get("finish_reason"), sent, wrote)
 
 
 def _anthropic(model, prompt, schema, timeout=None, temperature=0.4, images=None):
     content = [{"type": "image", "source": {"type": "base64", "media_type": typ, "data": base64.b64encode(raw).decode()}}
                for raw, typ in (images or [])] + [{"type": "text", "text": _wrapped(prompt, schema)}]
     body = {"model": model, "max_tokens": 8192, "temperature": temperature, "messages": [{"role": "user", "content": content}]}
-    r = httpx.post(f"{base_url()}/messages", json=body, timeout=timeout or 180,
+    r = httpx.post(f"{base_url()}/messages", json=body, timeout=config.AI_TIMEOUT if timeout is None else timeout,
                    headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
     if r.status_code != 200:
         _fail(r, model)
     data = r.json()
     text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
     u = data.get("usage") or {}
-    return _parse(text), int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
+    sent = int(u.get("input_tokens") or 0)
+    wrote = int(u.get("output_tokens") or 0)
+    finish = "length" if data.get("stop_reason") == "max_tokens" else data.get("stop_reason")
+    return _parse_answer(text, finish, sent, wrote)

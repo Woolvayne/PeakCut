@@ -1,6 +1,7 @@
 """All settings come from environment variables (or a .env file next to the project), so the same code runs
 on a laptop and on a server. Nothing here is specific to one machine."""
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -149,9 +150,23 @@ DATABASE_URL = env("DATABASE_URL") or f"sqlite:///{(DATA_DIR / 'peakcut.db').as_
 SKIP_STATIC = env("PEAKCUT_SKIP_STATIC", "0") == "1"
 STATIC_THRESHOLD = float(env("PEAKCUT_STATIC_THRESHOLD", "0.4"))
 STATIC_MIN_SECONDS = float(env("PEAKCUT_STATIC_MIN_SECONDS", "6"))
+def _env_seconds(name: str, default: float) -> float:
+    """A time limit in seconds from .env; a typo or nonsense number falls back instead of breaking startup."""
+    try:
+        v = float(env(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) and 1.0 <= v <= 3600.0 else default
+
+
+# How long one AI answer may take on a video or clip job, shared by any fallback retries of the same call.
+# Slow local models on a CPU can be given more room with PEAKCUT_AI_TIMEOUT (for example 600).
+AI_TIMEOUT = _env_seconds("PEAKCUT_AI_TIMEOUT", 180.0)
+# How long listing a service's models on the AI page may take.
+AI_MODELS_TIMEOUT = _env_seconds("PEAKCUT_AI_MODELS_TIMEOUT", 20.0)
 # How long one AI answer may take on a live stream. It is short on purpose: while the AI thinks, the
 # recording carries on, so a slow answer costs a check, not the stream.
-LIVE_AI_TIMEOUT = float(env("PEAKCUT_LIVE_AI_TIMEOUT", "45"))
+LIVE_AI_TIMEOUT = _env_seconds("PEAKCUT_LIVE_AI_TIMEOUT", 45.0)
 
 for d in (USERS_DIR, MODELS_DIR, TMP_DIR, FONTS_DIR):
     d.mkdir(parents=True, exist_ok=True)

@@ -4814,6 +4814,7 @@ function drawSchedule() {
       <b class="sch-range">${esc(range)}</b>
       <div class="sch-filters">${sel("plat", "Platform", [["", "All platforms"], ...Object.entries(APPS_BAR).map(([k, a]) => [k, a[0]])])}
         ${cps.length ? sel("camp", "Campaign", [["", "All campaigns"], ["-", "No campaign"], ...[...new Map(cps.map(x => [x.e.key, x.e.name])).entries()]]) : ""}
+        <select data-sch="limit" aria-label="Most videos per platform per day" title="Most videos per platform that fit on one day of the schedule">${[1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20].map(v => `<option value="${v}"${v === lim ? " selected" : ""}>Up to ${v} a day</option>`).join("")}</select>
         <button class="btn sm ${d.paused ? "primary" : ""}" data-act="schpause">${ic(d.paused ? "play" : "pause")}${d.paused ? "Resume" : "Pause"}</button></div></div>`;
   const note = d.paused ? `<div class="sch-note">${ic("pause")}<span>Posting is paused. Nothing goes out until you resume, except posts you send with Post now.</span></div>` : "";
   if (!accs.length && !(d.posts || []).length) {

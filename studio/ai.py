@@ -641,7 +641,9 @@ def _budget(timeout: float | None, default: float | None = None) -> tuple[float,
 
 
 def _remaining(deadline: float, budget: float) -> float:
-    left = deadline - time.monotonic()
+    # Clamp to the budget: two monotonic reads can differ by a few ulps of floating-point noise,
+    # which must never violate the shared-deadline contract (every attempt never exceeds the total budget).
+    left = min(deadline - time.monotonic(), budget)
     if left <= 0.05:
         raise httpx.ReadTimeout(f"The AI did not answer within its {budget:.0f}s timeout.")
     return left
